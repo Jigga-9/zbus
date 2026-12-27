@@ -5,9 +5,15 @@ use serde::{
 };
 use std::{borrow::Cow, num::NonZeroU32};
 use zbus_names::{BusName, ErrorName, InterfaceName, MemberName, UniqueName};
-use zvariant::{ObjectPath, Signature, Type, Value};
+use zvariant::{
+    Endian, ObjectPath, Signature, Type, Value,
+    serialized::{Data, Format},
+};
 
-use crate::message::{FieldCode, Header, Message};
+use crate::{
+    Result,
+    message::{FieldCode, Header, Message},
+};
 
 /// A collection of [`Field`] instances.
 ///
@@ -26,15 +32,220 @@ pub(crate) struct Fields<'f> {
     pub unix_fds: Option<u32>,
 }
 
-impl Fields<'_> {
+impl<'f> Fields<'f> {
     /// Create an empty collection of fields.
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Read the fields of a received message from `data`: the length of their array, then the
+    /// fields.
+    ///
+    /// Fields whose codes zbus doesn't know are ignored, as the D-Bus specification asks. Their
+    /// values are only skipped: decoding one could fail where the message is fine, as for a file
+    /// descriptor that didn't come with it.
+    pub fn read<'d: 'f>(data: &'d Data<'_, '_>, known: &'d KnownFields<'_, '_>) -> Result<Self> {
+        let Some(known) = &known.0 else {
+            return Ok(data.deserialize()?.0);
+        };
+        let mut fields = Self::new();
+        for field in known.iter().flatten() {
+            let ((code, value), _) = field.deserialize::<(FieldCode, Value<'_>)>()?;
+            fields.set(code, value)?;
+        }
+
+        Ok(fields)
+    }
+
+    fn set(&mut self, code: FieldCode, value: Value<'f>) -> zvariant::Result<()> {
+        match code {
+            FieldCode::Path => self.path = Some(ObjectPath::try_from(value)?),
+            FieldCode::Interface => self.interface = Some(name(value)?),
+            FieldCode::Member => self.member = Some(name(value)?),
+            FieldCode::ErrorName => self.error_name = Some(name(value)?),
+            FieldCode::ReplySerial => {
+                let serial = u32::try_from(value)?;
+                self.reply_serial = Some(serial.try_into().map_err(zvariant::Error::custom)?)
+            }
+            FieldCode::Destination => self.destination = Some(name(value)?),
+            FieldCode::Sender => self.sender = Some(name(value)?),
+            FieldCode::Signature => self.signature = Cow::Owned(Signature::try_from(value)?),
+            FieldCode::UnixFDs => self.unix_fds = Some(u32::try_from(value)?),
+            FieldCode::Invalid => return Err(invalid("code")),
+            FieldCode::Unknown => (),
+        }
+
+        Ok(())
+    }
+}
+
+fn name<'f, T>(value: Value<'f>) -> zvariant::Result<T>
+where
+    T: TryFrom<Value<'f>>,
+    T::Error: std::fmt::Display,
+{
+    T::try_from(value).map_err(zvariant::Error::custom)
+}
+
+fn invalid(what: &str) -> zvariant::Error {
+    zvariant::Error::custom(format_args!("invalid {what} in a message header field"))
+}
+
+/// Where the fields that zbus knows lie, in a header that has others too. `None` if it has no
+/// others, as nearly every message: its fields are then read as they are.
+///
+/// There is one place for each known code, so that a header that repeats fields takes no more
+/// memory than others. The last of them counts, as where all fields are read.
+pub(crate) struct KnownFields<'bytes, 'fds>(Option<[Option<Data<'bytes, 'fds>>; 9]>);
+
+impl<'bytes, 'fds> KnownFields<'bytes, 'fds> {
+    /// Go through the fields in `data`: the length of their array, then the fields.
+    pub fn find(data: &Data<'bytes, 'fds>) -> Result<Self> {
+        let mut skipper = Skipper {
+            bytes: data.bytes(),
+            pos: 0,
+            offset: data.context().position(),
+            endian: data.context().endian(),
+        };
+        let len = skipper.len_u32()?;
+        let end = skipper.pos.checked_add(len);
+        skipper.bytes = end
+            .and_then(|end| data.bytes().get(..end))
+            .ok_or_else(|| invalid("length"))?;
+
+        let mut known = [const { None }; 9];
+        let mut unknown = false;
+        while skipper.pos < skipper.bytes.len() {
+            skipper.padding(8)?;
+            let start = skipper.pos;
+            let code = skipper.byte()?;
+            // The variant is in the array of the fields, and in the structure of its field.
+            skipper.variant(2)?;
+            match code {
+                0 => return Err(invalid("code").into()),
+                1..=9 => known[usize::from(code) - 1] = Some(start..skipper.pos),
+                _ => unknown = true,
+            }
+        }
+
+        Ok(Self(unknown.then(|| {
+            known.map(|range| range.map(|range| data.slice(range)))
+        })))
+    }
+}
+
+/// How many containers a value can be in, at most.
+const MAX_DEPTH: u8 = 64;
+
+/// Skips values in the D-Bus format, reading no more of them than their padding and what tells
+/// where they end.
+struct Skipper<'b> {
+    bytes: &'b [u8],
+    pos: usize,
+    /// Where `bytes` start in the message, which is what padding is counted from.
+    offset: usize,
+    endian: Endian,
+}
+
+impl<'b> Skipper<'b> {
+    fn take(&mut self, len: usize) -> zvariant::Result<&'b [u8]> {
+        let end = self.pos.checked_add(len);
+        let taken = end.and_then(|end| self.bytes.get(self.pos..end));
+        let taken = taken.ok_or_else(|| invalid("length"))?;
+        self.pos += len;
+
+        Ok(taken)
+    }
+
+    fn byte(&mut self) -> zvariant::Result<u8> {
+        self.take(1).map(|bytes| bytes[0])
+    }
+
+    fn len_u32(&mut self) -> zvariant::Result<usize> {
+        self.take(4)
+            .map(|bytes| self.endian.read_u32(bytes) as usize)
+    }
+
+    fn padding(&mut self, alignment: usize) -> zvariant::Result<()> {
+        let len = (self.offset + self.pos).wrapping_neg() % alignment;
+        match self.take(len)?.iter().all(|byte| *byte == 0) {
+            true => Ok(()),
+            false => Err(invalid("padding")),
+        }
+    }
+
+    /// Skip a variant in `depth` containers: the signature of its value, then the value.
+    fn variant(&mut self, depth: u8) -> zvariant::Result<()> {
+        let len = self.byte()?;
+        let bytes = self.take(len.into())?;
+        let signature = Signature::from_bytes(bytes).map_err(|_| invalid("signature"))?;
+        // A variant holds one complete type. Several are parsed as a structure, and none as a unit.
+        let single = match signature {
+            Signature::Unit => false,
+            Signature::Structure(_) => signature.string_len() == bytes.len(),
+            _ => true,
+        };
+        // Where zvariant is built for GVariant as well, `m` is the maybe type, which D-Bus lacks.
+        if !single || bytes.contains(&b'm') {
+            return Err(invalid("signature"));
+        }
+        // The 0 that ends it. zvariant doesn't check it either, and being stricter than it is here
+        // would end the connection on messages that zbus took before.
+        self.byte()?;
+
+        self.value(&signature, depth + 1)
+    }
+
+    /// Skip a value of the type of `signature`, in `depth` containers.
+    fn value(&mut self, signature: &Signature, depth: u8) -> zvariant::Result<()> {
+        // This also keeps the recursion bounded.
+        if depth > MAX_DEPTH {
+            return Err(invalid("nesting"));
+        }
+        let alignment = signature.alignment(Format::DBus);
+        self.padding(alignment)?;
+
+        match signature {
+            // The length of a string, or of a signature, doesn't count the 0 that ends it.
+            Signature::Str | Signature::ObjectPath => {
+                let len = self.len_u32()?;
+                self.take(len)?;
+                self.byte()?;
+            }
+            Signature::Signature => {
+                let len = self.byte()?;
+                self.take(len.into())?;
+                self.byte()?;
+            }
+            Signature::Variant => self.variant(depth)?,
+            // The length of an array doesn't count the padding before its first element.
+            Signature::Array(element) => {
+                let len = self.len_u32()?;
+                self.padding(element.alignment(Format::DBus))?;
+                self.take(len)?;
+            }
+            Signature::Dict { .. } => {
+                let len = self.len_u32()?;
+                self.padding(8)?;
+                self.take(len)?;
+            }
+            Signature::Structure(fields) => {
+                for field in fields.iter() {
+                    self.value(field, depth + 1)?;
+                }
+            }
+            // The values of any other type are of a fixed size, which is their alignment.
+            _ => {
+                self.take(alignment)?;
+            }
+        }
+
+        Ok(())
+    }
 }
 
 impl Serialize for Fields<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
@@ -80,7 +291,7 @@ impl Serialize for Fields<'_> {
 struct SignatureSerializer<'a>(&'a Signature);
 
 impl Serialize for SignatureSerializer<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
@@ -96,7 +307,7 @@ impl Serialize for SignatureSerializer<'_> {
 }
 
 impl<'de: 'f, 'f> Deserialize<'de> for Fields<'f> {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
@@ -113,46 +324,13 @@ impl<'de> Visitor<'de> for FieldsVisitor {
         formatter.write_str("D-Bus message header fields")
     }
 
-    fn visit_seq<V>(self, mut visitor: V) -> Result<Fields<'de>, V::Error>
+    fn visit_seq<V>(self, mut visitor: V) -> std::result::Result<Fields<'de>, V::Error>
     where
         V: SeqAccess<'de>,
     {
         let mut fields = Fields::new();
         while let Some((code, value)) = visitor.next_element::<(FieldCode, Value<'de>)>()? {
-            match code {
-                FieldCode::Path => {
-                    fields.path = Some(ObjectPath::try_from(value).map_err(V::Error::custom)?)
-                }
-                FieldCode::Interface => {
-                    fields.interface =
-                        Some(InterfaceName::try_from(value).map_err(V::Error::custom)?)
-                }
-                FieldCode::Member => {
-                    fields.member = Some(MemberName::try_from(value).map_err(V::Error::custom)?)
-                }
-                FieldCode::ErrorName => {
-                    fields.error_name = Some(ErrorName::try_from(value).map_err(V::Error::custom)?)
-                }
-                FieldCode::ReplySerial => {
-                    let value = u32::try_from(value)
-                        .map_err(V::Error::custom)
-                        .and_then(|v| v.try_into().map_err(V::Error::custom))?;
-                    fields.reply_serial = Some(value)
-                }
-                FieldCode::Destination => {
-                    fields.destination = Some(BusName::try_from(value).map_err(V::Error::custom)?)
-                }
-                FieldCode::Sender => {
-                    fields.sender = Some(UniqueName::try_from(value).map_err(V::Error::custom)?)
-                }
-                FieldCode::Signature => {
-                    fields.signature =
-                        Cow::Owned(Signature::try_from(value).map_err(V::Error::custom)?)
-                }
-                FieldCode::UnixFDs => {
-                    fields.unix_fds = Some(u32::try_from(value).map_err(V::Error::custom)?)
-                }
-            }
+            fields.set(code, value).map_err(V::Error::custom)?;
         }
 
         Ok(fields)

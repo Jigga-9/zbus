@@ -13,8 +13,8 @@ mod field_code;
 pub(crate) use field_code::FieldCode;
 
 mod fields;
-pub(crate) use fields::Fields;
 use fields::QuickFields;
+pub(crate) use fields::{Fields, KnownFields};
 
 mod body;
 pub use body::Body;
@@ -139,7 +139,8 @@ impl Message {
 
         let (primary_header, fields_len) = PrimaryHeader::read_from_data(&bytes)?;
         let fields_bytes = bytes.slice(PRIMARY_HEADER_SIZE..);
-        let (fields, _) = fields_bytes.deserialize()?;
+        let known_fields = KnownFields::find(&fields_bytes)?;
+        let fields = Fields::read(&fields_bytes, &known_fields)?;
         let header = Header::new(primary_header.clone(), fields);
 
         let header_len = MIN_MESSAGE_SIZE + fields_len as usize;
@@ -328,6 +329,9 @@ impl fmt::Display for Message {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod unknown;
 
 #[cfg(test)]
 mod tests {
