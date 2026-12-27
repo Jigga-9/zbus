@@ -48,11 +48,11 @@ serde_bytes = ["zvariant/serde_bytes"]
 async-fs = []
 
 [dependencies]
-zbus_macros = { path = "../zbus_macros", version = "5.19.0" }
-zvariant = { path = "../zvariant", features = [
+zbus_macros = { version = "5.19.0" }
+zvariant = { features = [
     "enumflags2",
 ], version = "5.14.0" }
-zbus_names = { path = "../zbus_names", version = "4.3.4" }
+zbus_names = { version = "4.3.4" }
 
 serde.workspace = true
 serde_repr.workspace = true
